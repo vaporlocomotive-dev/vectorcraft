@@ -104,14 +104,28 @@ impl PaintOverprint {
         mode: BlendMode,
         draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
     ) {
+        self.draw_paint(ex, s, paint, mode, true, draw);
+    }
+
+    /// Like [`Self::draw`], but only knocks out a discarded paper white `paint` inside an
+    /// overprinting form or cell when `knock_out_white` is true.
+    pub(super) fn draw_paint<'a>(
+        self,
+        ex: &mut Exporter<'a>,
+        s: &mut Surface,
+        paint: &Paint,
+        mode: BlendMode,
+        knock_out_white: bool,
+        draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
+    ) {
         let on = self.asked();
         let outer = ex.overprint_blends;
         // A blend mode applies to the paints until a group or a soft mask is opened in it, which blends as
         // a whole: the paints in that keep the inks below them there.
         ex.overprint_blends = s.compositing().blends || mode != BlendMode::Normal || (outer && !on);
         match self {
-            Self::Object(_) => ex.overprinting(s, on, paint, draw),
-            Self::Character(_) => ex.char_overprinting(s, on, paint, draw),
+            Self::Object(_) => ex.overprinting_with(s, on, paint, knock_out_white, draw),
+            Self::Character(_) => ex.char_overprinting_with(s, on, paint, knock_out_white, draw),
         }
         ex.overprint_blends = outer;
     }
@@ -2358,6 +2372,17 @@ impl Exporter<'_> {
     /// Overprint, [`Self::discards_white`]). A paper white fill or stroke inside an overprinting
     /// form or cell knocks out instead of inheriting `/OPM 1`.
     pub(super) fn overprinting(&mut self, s: &mut Surface, overprints: bool, paint: &Paint, draw: impl FnOnce(&mut Self, &mut Surface)) {
+        self.overprinting_with(s, overprints, paint, true, draw);
+    }
+
+    fn overprinting_with(
+        &mut self,
+        s: &mut Surface,
+        overprints: bool,
+        paint: &Paint,
+        knock_out_white: bool,
+        draw: impl FnOnce(&mut Self, &mut Surface),
+    ) {
         if self.overprint && self.overprints(overprints, paint) {
             self.overprinted = true;
             let outer = std::mem::replace(&mut self.tiles_overprint, true);
@@ -2366,7 +2391,7 @@ impl Exporter<'_> {
             crate::forms::form(s, Mark::Overprint, |s| draw(self, s));
             self.tiles_overprint = outer;
             self.gradients_cover = outer_cover;
-        } else if self.keeps_inks_below() && self.discards_white(paint) {
+        } else if knock_out_white && self.keeps_inks_below() && self.discards_white(paint) {
             self.overprinted = true;
             let outer = std::mem::replace(&mut self.tiles_overprint, false);
             crate::forms::form(s, Mark::KnockOut, |s| draw(self, s));
@@ -2384,13 +2409,20 @@ impl Exporter<'_> {
     /// [`Self::overprinting`] for a character fill or stroke, which has no blend mode of its own:
     /// with [`Self::darken_overprints`] an overprinting one is drawn with Darken. Plate
     /// preparation has already applied Discard White Overprint to the source paint.
-    pub(super) fn char_overprinting(&mut self, s: &mut Surface, overprints: bool, paint: &Paint, draw: impl FnOnce(&mut Self, &mut Surface)) {
+    fn char_overprinting_with(
+        &mut self,
+        s: &mut Surface,
+        overprints: bool,
+        paint: &Paint,
+        knock_out_white: bool,
+        draw: impl FnOnce(&mut Self, &mut Surface),
+    ) {
         if self.darken_overprints && character_overprints(overprints, paint, self.brush_plate.is_some(), |p| self.discards_white(p)) {
             s.push_blend_mode(krilla::blend::BlendMode::Darken);
-            self.overprinting(s, overprints, paint, draw);
+            self.overprinting_with(s, overprints, paint, knock_out_white, draw);
             s.pop();
         } else {
-            self.overprinting(s, overprints, paint, draw);
+            self.overprinting_with(s, overprints, paint, knock_out_white, draw);
         }
     }
 
@@ -3406,7 +3438,10 @@ impl Exporter<'_> {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }
         self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;
-        overprint.draw(self, s, &st.paint, blend_mode, |ex, s| {
+        // Only calligraphic and bristle brushes paint directly with `st.paint`; the other kinds
+        // let each generated piece decide whether its own paint knocks out.
+        let uses_stroke_paint = matches!(b.kind, vectorcraft_brush::BrushKind::Calligraphic(_) | vectorcraft_brush::BrushKind::Bristle(_));
+        overprint.draw_paint(self, s, &st.paint, blend_mode, uses_stroke_paint, |ex, s| {
             let mut pushes = 0;
             let plate = ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal;
             let overprints = st.opacity < 1.0 && !plate && ex.overprints_on(s, blend_mode);
@@ -5178,5 +5213,92 @@ mod tests {
         let n = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed)));
         let brushes = vectorcraft_brush::BrushLookup::default();
         assert!(BrushSearch::new(&d.symbol_boxes(), &brushes).node(&n, true, 0));
+    }
+
+    /// Inside an overprinting context (such as an overprinting pattern cell), a white stroke paint
+    /// on a non-colorized scatter, art, or pattern brush must not wrap non-white brush art in a
+    /// knockout form or clear `tiles_overprint`. Calligraphic brushes paint with the stroke paint
+    /// directly, so their white stroke knocks out.
+    #[test]
+    fn white_stroked_non_colorized_brush_keeps_non_white_art_overprinting() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter, store};
+        use vectorcraft_color::Color;
+
+        let cmyk_white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        let rgb_white = Color::rgb(1.0, 1.0, 1.0);
+        let k50 = Color::cmyk(0.0, 0.0, 0.0, 0.5);
+        let k50_bar =
+            || Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 30.0)), Appearance::basic(Paint::solid(k50), Paint::None, 0.0));
+        let k50_and_white = || {
+            let white = Node::path(
+                NodeId(0),
+                shapes::rectangle(Rect::new(20.0, 6.0, 40.0, 24.0)),
+                Appearance::basic(Paint::solid(cmyk_white), Paint::None, 0.0),
+            );
+            Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(k50_bar()), Arc::new(white)], clip: false })
+        };
+        let run = |kind: &str, art: Node, stroke_color: Color, stroke_overprint: bool| {
+            let mut d = Document::new(200.0, 100.0);
+            d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+            d.setup.discard_white_overprint = true;
+            let brush_kind = match kind {
+                "scatter" => BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }),
+                "art" => BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() }),
+                "pattern" => BrushKind::Pattern(PatternBrush { side: art, colorization: Colorization::None, ..Default::default() }),
+                "calligraphic" => BrushKind::Calligraphic(Calligraphic::default()),
+                other => panic!("unexpected brush kind: {other}"),
+            };
+            store(&mut d, &[Brush { name: "Test".into(), kind: brush_kind }]);
+            let bp = shapes::line(craft_geom::Point::new(20.0, 50.0), craft_geom::Point::new(180.0, 50.0)).to_bezpath();
+            let mut st = StrokeLayer::new(Paint::solid(stroke_color), 4.0);
+            st.brush = Some("Test".into());
+            st.overprint = stroke_overprint;
+            let page = Rect::new(0.0, 0.0, 200.0, 100.0);
+            let settings = crate::PdfOptions::uncompressed().settings;
+            let mut ex = Exporter::new(&d, &settings);
+            ex.overprint = true;
+            ex.tiles_overprint = true;
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(200.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            assert!(ex.brush_art(&mut surface, (&bp, None), &st, page, PaintOverprint::Object(stroke_overprint), None));
+            let kept_overprint = ex.tiles_overprint;
+            surface.finish();
+            written.finish();
+            let bytes = crate::forms::finish(pdf.finish().unwrap(), &d, &settings, false, ex.overprinted, false).unwrap();
+            let xref = crate::patch::Xref::read(&bytes).unwrap();
+            let objects = crate::forms::objects(&bytes, &xref);
+            let ko_forms: Vec<String> = objects
+                .values()
+                .filter(|o| o.dict.name(b"Subtype") == Some(b"Form"))
+                .filter_map(|o| o.data(&bytes, u64::MAX).map(|b| String::from_utf8_lossy(&b).into_owned()))
+                .filter(|s| s.starts_with("/VCko gs\n"))
+                .collect();
+            let decoded: String = objects
+                .values()
+                .filter_map(|o| o.data(&bytes, u64::MAX).map(|b| String::from_utf8_lossy(&b).into_owned()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (kept_overprint, ko_forms, decoded)
+        };
+
+        for kind in ["scatter", "art", "pattern"] {
+            for (color_name, color) in [("cmyk white", cmyk_white), ("rgb white", rgb_white)] {
+                for op in [false, true] {
+                    let (kept, ko_forms, pdf) = run(kind, k50_bar(), color, op);
+                    assert!(kept, "{kind}/{color_name}/op={op}: tiles_overprint must stay true");
+                    assert!(ko_forms.is_empty(), "{kind}/{color_name}/op={op}: non-white brush art must not knock out: {ko_forms:?}");
+                    assert!(pdf.contains("0 0 0 0.5 k"), "{kind}/{color_name}/op={op}: expected K 50 fill");
+                }
+            }
+            let (kept, ko_forms, _) = run(kind, k50_and_white(), cmyk_white, false);
+            assert!(kept, "{kind}/mixed: tiles_overprint must stay true");
+            assert!(ko_forms.iter().any(|s| s.contains("0 0 0 0 k")), "{kind}/mixed: white box must knock out: {ko_forms:?}");
+            assert!(ko_forms.iter().all(|s| !s.contains("0 0 0 0.5 k")), "{kind}/mixed: K 50 bar must not knock out: {ko_forms:?}");
+        }
+
+        let (kept, ko_forms, _) = run("calligraphic", k50_bar(), cmyk_white, false);
+        assert!(kept, "calligraphic: tiles_overprint must be restored");
+        assert!(ko_forms.iter().any(|s| s.contains("0 0 0 0 k")), "calligraphic white stroke must knock out: {ko_forms:?}");
     }
 }
