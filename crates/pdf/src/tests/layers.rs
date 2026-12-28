@@ -474,6 +474,126 @@ fn a_white_spot_ink_keeps_overprinting_under_discard_white_overprint() {
 }
 
 #[test]
+fn white_in_overprinting_brush_knocks_out_with_discard_white_overprint() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter, store};
+    use vectorcraft_doc::NodeId;
+
+    let cmyk_white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let k50 = Color::cmyk(0.0, 0.0, 0.0, 0.5);
+    let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    let build = |art: Node, kind: &str, discard: bool, spot: bool| {
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d.setup.discard_white_overprint = discard;
+        if spot {
+            d.swatches.push(vectorcraft_color::Swatch { name: "Opaque White".into(), paint: Paint::solid(cmyk_white), global: true, spot: true });
+        }
+        let bg = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)),
+            Appearance::basic(Paint::solid(magenta), Paint::None, 0.0),
+        );
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, bg).unwrap();
+        let brush_kind = match kind {
+            "scatter" => BrushKind::Scatter(Scatter { art, ..Default::default() }),
+            "art" => BrushKind::Art(ArtBrush { art, ..Default::default() }),
+            "pattern" => BrushKind::Pattern(PatternBrush { side: art, ..Default::default() }),
+            other => panic!("unexpected brush kind: {other}"),
+        };
+        store(&mut d, &[Brush { name: "Test".into(), kind: brush_kind }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.brush = Some("Test".into());
+        stroke.overprint = true;
+        let line = Node::path(d.alloc_id(), shapes::line(Point::new(20.0, 50.0), Point::new(180.0, 50.0)), look);
+        d.insert(Some(l), 1, line).unwrap();
+        d
+    };
+    let forms = |d: &Document, v: Value| {
+        let mut v = v;
+        v["compression"] = json!({"compressText": false});
+        let r = export(d, v);
+        let text = String::from_utf8_lossy(&r.bytes).into_owned();
+        let xref = crate::patch::Xref::read(&r.bytes).unwrap();
+        let streams: Vec<String> = crate::forms::objects(&r.bytes, &xref)
+            .values()
+            .filter(|o| o.dict.name(b"Subtype") == Some(b"Form"))
+            .filter_map(|o| o.data(&r.bytes, u64::MAX).map(|b| String::from_utf8_lossy(&b).into_owned()))
+            .collect();
+        (text, streams)
+    };
+    let group = |top: Node| {
+        let bar = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 30.0)), Appearance::basic(Paint::solid(k50), Paint::None, 0.0));
+        Node::new(NodeId(0), NodeKind::Group { children: vec![bar.into(), top.into()], clip: false })
+    };
+    let white_box =
+        |paint: Paint| Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 6.0, 40.0, 24.0)), Appearance::basic(paint, Paint::None, 0.0));
+
+    // Scatter, art and pattern brushes with CMYK white box, across default PDF, PDF/X-1a and PDF/X-4.
+    let standard_opts = [
+        ("default", json!({})),
+        ("pdfX1a", json!({"standard": "pdfX1a", "compatibility": "1.4"})),
+        ("pdfX4", json!({"standard": "pdfX4", "compatibility": "1.6"})),
+    ];
+    for kind in ["scatter", "art", "pattern"] {
+        let d = build(group(white_box(Paint::solid(cmyk_white))), kind, true, false);
+        for (std_name, opts) in &standard_opts {
+            let (text, streams) = forms(&d, opts.clone());
+            assert!(text.contains("/Type/ExtGState/OP true/op true/OPM 1"), "{kind}/{std_name}: missing /OPM 1");
+            assert!(text.contains("/Type/ExtGState/OP false/op false"), "{kind}/{std_name}: missing /OP false/op false");
+            let ko_forms: Vec<&String> = streams.iter().filter(|s| s.starts_with("/VCko gs\n")).collect();
+            assert!(!ko_forms.is_empty(), "{kind}/{std_name}: white box must draw in a /VCko gs form: {streams:?}");
+            assert!(ko_forms.iter().all(|s| s.contains("0 0 0 0 k")), "{kind}/{std_name}: {ko_forms:?}");
+            let op_forms: Vec<&String> = streams.iter().filter(|s| s.starts_with("/VCop gs\n")).collect();
+            assert!(op_forms.iter().all(|s| !s.contains("0 0 0 0 k")), "{kind}/{std_name}: white must not paint under /VCop gs: {op_forms:?}");
+        }
+    }
+
+    // RGB white, white stroke, white type run fill, and [Fill(white), Stroke(black)] text.
+    let rgb_white = white_box(Paint::solid(Color::rgb(1.0, 1.0, 1.0)));
+    let white_stroke =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 6.0, 40.0, 24.0)), Appearance::basic(Paint::None, Paint::solid(cmyk_white), 2.0));
+    let white_type = Node::new(
+        NodeId(0),
+        NodeKind::Text(Box::new(TextObject::point(
+            Point::new(20.0, 20.0),
+            "Hi",
+            CharStyle { size: 12.0, fill: Paint::solid(cmyk_white), ..Default::default() },
+        ))),
+    );
+    let mut fill_stroke_type = Node::new(
+        NodeId(0),
+        NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 20.0), "Hi", CharStyle { size: 12.0, fill: Paint::None, ..Default::default() }))),
+    );
+    fill_stroke_type.appearance = Appearance::basic(Paint::solid(cmyk_white), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0).into();
+    for (case, top, want_ko) in [
+        ("rgb white", rgb_white, "0 0 0 0 k"),
+        ("white stroke", white_stroke, "0 0 0 0 K"),
+        ("white type", white_type, "0 0 0 0 k"),
+        ("fill-stroke type", fill_stroke_type, "0 0 0 0 k"),
+    ] {
+        let d = build(group(top), "scatter", true, false);
+        let (_, streams) = forms(&d, json!({}));
+        let ko_forms: Vec<&String> = streams.iter().filter(|s| s.starts_with("/VCko gs\n")).collect();
+        assert!(ko_forms.iter().any(|s| s.contains(want_ko)), "{case}: expected {want_ko} in /VCko gs: {streams:?}");
+        if case == "fill-stroke type" {
+            assert!(ko_forms.iter().all(|s| !s.contains("0 0 0 1 K")), "black stroke must still overprint: {ko_forms:?}");
+        }
+    }
+
+    // With Discard White Overprint off, white leaves the inks below it (no /VCko gs form).
+    let off = build(group(white_box(Paint::solid(cmyk_white))), "scatter", false, false);
+    let (_, streams) = forms(&off, json!({}));
+    assert!(streams.iter().all(|s| !s.starts_with("/VCko gs\n")), "discard off must not knock out: {streams:?}");
+
+    // A white spot ink keeps overprinting with Discard White Overprint on.
+    let spot = build(group(white_box(Paint::Solid { color: cmyk_white, swatch: Some("Opaque White".into()), tint: 1.0 })), "scatter", true, true);
+    let (_, streams) = forms(&spot, json!({}));
+    assert!(streams.iter().all(|s| !s.starts_with("/VCko gs\n")), "spot white must not knock out: {streams:?}");
+}
+
+#[test]
 fn contour_fallback_overprints_according_to_its_solid_paint() {
     use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Swatch};
 

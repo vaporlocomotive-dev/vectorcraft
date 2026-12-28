@@ -2355,7 +2355,8 @@ impl Exporter<'_> {
 
     /// Draw a fill or stroke of `paint` with `draw`: as a form marked to overprint when it
     /// `overprints`, paints and overprints are kept (but not a paper white one with Discard White
-    /// Overprint, [`Self::discards_white`]).
+    /// Overprint, [`Self::discards_white`]). A paper white fill or stroke inside an overprinting
+    /// form or cell knocks out instead of inheriting `/OPM 1`.
     pub(super) fn overprinting(&mut self, s: &mut Surface, overprints: bool, paint: &Paint, draw: impl FnOnce(&mut Self, &mut Surface)) {
         if self.overprint && self.overprints(overprints, paint) {
             self.overprinted = true;
@@ -2365,6 +2366,11 @@ impl Exporter<'_> {
             crate::forms::form(s, Mark::Overprint, |s| draw(self, s));
             self.tiles_overprint = outer;
             self.gradients_cover = outer_cover;
+        } else if self.keeps_inks_below() && self.discards_white(paint) {
+            self.overprinted = true;
+            let outer = std::mem::replace(&mut self.tiles_overprint, false);
+            crate::forms::form(s, Mark::KnockOut, |s| draw(self, s));
+            self.tiles_overprint = outer;
         } else {
             draw(self, s);
         }
@@ -2390,7 +2396,7 @@ impl Exporter<'_> {
 
     /// Whether paint `p` knocks out where it overprints under Document Setup → Discard White
     /// Overprint ([`vectorcraft_doc::overprint::DiscardWhite::discards`]).
-    fn discards_white(&mut self, p: &Paint) -> bool {
+    pub(super) fn discards_white(&mut self, p: &Paint) -> bool {
         self.doc.setup.discard_white_overprint && self.paper_white(p)
     }
 

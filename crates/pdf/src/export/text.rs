@@ -59,6 +59,7 @@ impl Exporter<'_> {
         let fill_stroke = plain
             .as_ref()
             .and_then(|_| fill_stroke_text(n, t, &layout, self.tile_placement))
+            .filter(|(fl, st, _)| !self.keeps_inks_below() || (!self.discards_white(&fl.paint) && !self.discards_white(&st.paint)))
             .filter(|_| layout.glyphs.iter().enumerate().all(|(gi, g)| self.writes_as_text(&layout, gi, g)));
         // Underline and strikethrough bars are painted with that style as paths: filled under the
         // text and stroked over it, so the stroke stays above every fill. So are the outlines of a
